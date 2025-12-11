@@ -1,5 +1,5 @@
 {
-  "name": "NeuroBridge Assistant",
+  "name": "ND4I",
   "description": "A multi-modal assistant for neurodivergent individuals using Gemini Live API for real-time visual and audio guidance.",
   "requestFramePermissions": [
     "camera",

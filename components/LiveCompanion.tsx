@@ -10,7 +10,7 @@ interface LiveCompanionProps {
 type MediaSourceType = 'camera' | 'screen' | 'file';
 
 const FRAME_RATE = 1; // Frames per second sent to model
-const JPEG_QUALITY = 0.6;
+const JPEG_QUALITY = 0.5; // Reduced quality to prevent network congestion
 
 const LiveCompanion: React.FC<LiveCompanionProps> = ({ onBack }) => {
   const [status, setStatus] = useState<ConnectionStatus>(ConnectionStatus.DISCONNECTED);
@@ -59,8 +59,10 @@ const LiveCompanion: React.FC<LiveCompanionProps> = ({ onBack }) => {
       const ai = new GoogleGenAI({ apiKey: process.env.API_KEY });
       
       // Initialize Audio Contexts if not present
+      // FIX: Removed { sampleRate: 16000 } constraint to allow native hardware rate (48k/44.1k)
+      // This prevents crashes when system audio doesn't support 16k natively.
       if (!inputContextRef.current) {
-        inputContextRef.current = new (window.AudioContext || (window as any).webkitAudioContext)({ sampleRate: 16000 });
+        inputContextRef.current = new (window.AudioContext || (window as any).webkitAudioContext)();
       }
       if (!audioContextRef.current) {
         audioContextRef.current = new (window.AudioContext || (window as any).webkitAudioContext)({ sampleRate: 24000 });
@@ -70,7 +72,6 @@ const LiveCompanion: React.FC<LiveCompanionProps> = ({ onBack }) => {
       const outputCtx = audioContextRef.current!;
 
       // Resume contexts safely. 
-      // Network Error often happens if we try to connect but the browser has blocked the AudioContext, causing strange internal states.
       try {
         if (inputCtx.state === 'suspended') await inputCtx.resume();
         if (outputCtx.state === 'suspended') await outputCtx.resume();
@@ -89,7 +90,7 @@ const LiveCompanion: React.FC<LiveCompanionProps> = ({ onBack }) => {
           systemInstruction: `You are a supportive, calm, and observant companion for a neurodivergent individual. 
           Your goal is to help interpret social situations, organize thoughts, or provide reassurance. 
           If the user shares a screen or video, analyze the content, explain social cues, or summarize what is happening.
-          Keep responses concise, clear, and warm.`
+          Keep responses concise, clear, and warm. Do not stop analyzing unless asked.`
         },
         callbacks: {
           onopen: async () => {
@@ -124,10 +125,11 @@ const LiveCompanion: React.FC<LiveCompanionProps> = ({ onBack }) => {
               nextStartTimeRef.current += audioBuffer.duration;
             }
           },
-          onclose: () => {
-             console.log("Session closed");
+          onclose: (e) => {
+             console.log("Session closed", e);
              if (mountedRef.current && sessionActiveRef.current) {
                 setStatus(ConnectionStatus.DISCONNECTED);
+                setErrorMsg("Session ended unexpectedly.");
              }
           },
           onerror: (e) => {
@@ -135,15 +137,12 @@ const LiveCompanion: React.FC<LiveCompanionProps> = ({ onBack }) => {
             if (mountedRef.current) {
                setStatus(ConnectionStatus.ERROR);
                setErrorMsg("Connection interrupted.");
-               // Don't auto-retry immediately on generic network errors to avoid loops
             }
           }
         }
       });
       
       sessionPromiseRef.current = sessionPromise;
-
-      // Critical: Await the connection so we catch 503/errors in the catch block
       await sessionPromise;
 
     } catch (err: any) {
@@ -162,13 +161,13 @@ const LiveCompanion: React.FC<LiveCompanionProps> = ({ onBack }) => {
   };
 
   const initializeSession = async () => {
-    sessionActiveRef.current = true; // Mark intention to be active
+    sessionActiveRef.current = true; 
     await connectToGemini();
   };
 
   // --- Media Switching Logic ---
 
-  const cleanupCurrentMedia = () => {
+  const cleanupCurrentMedia = async () => {
     // Stop video capture loop
     if (frameIntervalRef.current) {
       window.clearInterval(frameIntervalRef.current);
@@ -177,15 +176,15 @@ const LiveCompanion: React.FC<LiveCompanionProps> = ({ onBack }) => {
 
     // Stop audio processing nodes
     if (sourceRef.current) {
-      sourceRef.current.disconnect();
+      try { sourceRef.current.disconnect(); } catch (e) {}
       sourceRef.current = null;
     }
     if (processorRef.current) {
-      processorRef.current.disconnect();
+      try { processorRef.current.disconnect(); } catch (e) {}
       processorRef.current = null;
     }
     if (muteNodeRef.current) {
-      muteNodeRef.current.disconnect();
+      try { muteNodeRef.current.disconnect(); } catch (e) {}
       muteNodeRef.current = null;
     }
 
@@ -200,10 +199,22 @@ const LiveCompanion: React.FC<LiveCompanionProps> = ({ onBack }) => {
       URL.revokeObjectURL(fileURLRef.current);
       fileURLRef.current = null;
     }
+    
+    // CRITICAL: Close and nullify the input context to prevent sample rate mismatches
+    // when switching between Mic (mono/16k) and System Audio (stereo/48k).
+    if (inputContextRef.current) {
+      try {
+        await inputContextRef.current.close();
+      } catch (e) {
+        console.warn("Error closing input context:", e);
+      }
+      inputContextRef.current = null;
+    }
   };
 
   const switchMediaSource = async (type: MediaSourceType, file?: File) => {
-    // Note: We don't check sessionActiveRef here strictly because we might want to setup media while reconnecting
+    // Temporarily set status to show we are working
+    const previousSource = activeSource;
     
     const videoEl = videoRef.current;
     if (!videoEl) return;
@@ -212,7 +223,7 @@ const LiveCompanion: React.FC<LiveCompanionProps> = ({ onBack }) => {
     let newFileURL: string | null = null;
 
     try {
-      // 1. Acquire new media FIRST (before cleaning up old one) to handle cancellation gracefully
+      // 1. Acquire new media FIRST
       if (type === 'camera') {
         newStream = await navigator.mediaDevices.getUserMedia({ 
           audio: { echoCancellation: true }, 
@@ -223,35 +234,37 @@ const LiveCompanion: React.FC<LiveCompanionProps> = ({ onBack }) => {
         try {
           newStream = await navigator.mediaDevices.getDisplayMedia({ 
             video: true, 
-            audio: true // Important for YouTube
+            audio: true 
           });
         } catch (err) {
-          // User cancelled screen share. 
           console.log("Screen share cancelled by user.");
-          // Return early. Do NOT cleanup current media. State remains as is.
           return; 
         }
       } 
       else if (type === 'file' && file) {
         newFileURL = URL.createObjectURL(file);
-        // For file, we need to set src to video element to capture stream, handled after cleanup
       }
 
-      // 2. Cleanup old media only after successful acquisition (or prep) of new media
-      cleanupCurrentMedia();
+      // 2. Cleanup old media (and fully reset AudioContext)
+      await cleanupCurrentMedia();
+      
+      // 3. Re-initialize Input Audio Context
+      // FIX: Use default constructor without forced sampleRate to handle system audio correctly
+      inputContextRef.current = new (window.AudioContext || (window as any).webkitAudioContext)();
+      const inputCtx = inputContextRef.current;
+
       setActiveSource(type);
 
-      // 3. Apply new media
+      // 4. Apply new media
       if (type === 'file' && newFileURL) {
         fileURLRef.current = newFileURL;
         videoEl.srcObject = null;
         videoEl.src = newFileURL;
-        videoEl.muted = false; // Unmute so user hears the file
+        videoEl.muted = false; 
         videoEl.loop = true;
         await videoEl.play();
         
-        // Capture stream from the video element
-        // @ts-ignore - mozCaptureStream for Firefox support
+        // @ts-ignore 
         newStream = videoEl.captureStream ? videoEl.captureStream() : videoEl.mozCaptureStream();
       } else if (newStream) {
         videoEl.src = "";
@@ -260,9 +273,8 @@ const LiveCompanion: React.FC<LiveCompanionProps> = ({ onBack }) => {
         await videoEl.play();
 
         if (type === 'screen') {
-           // Handle user stopping screen share via browser UI
            newStream.getVideoTracks()[0].onended = () => {
-            switchMediaSource('camera'); // Fallback to camera
+            switchMediaSource('camera'); 
           };
         }
       }
@@ -270,34 +282,37 @@ const LiveCompanion: React.FC<LiveCompanionProps> = ({ onBack }) => {
       streamRef.current = newStream;
       if (!newStream) return;
 
-      // 4. Setup Audio Processing (Send to Gemini)
-      const inputCtx = inputContextRef.current;
+      // Small delay to ensure stream audio tracks are ready (YouTube/System audio latency)
+      await new Promise(resolve => setTimeout(resolve, 500));
+
+      // 5. Setup Audio Processing
       if (inputCtx) {
-        // Determine audio source track
         const audioTracks = newStream.getAudioTracks();
         if (audioTracks.length > 0) {
+          // Use the specific stream for the source
           const source = inputCtx.createMediaStreamSource(newStream);
           sourceRef.current = source;
           
           const processor = inputCtx.createScriptProcessor(4096, 1, 1);
           processorRef.current = processor;
           
+          // Use dynamic sample rate from the context we just created
           const actualSampleRate = inputCtx.sampleRate;
 
           processor.onaudioprocess = (e) => {
             if (!sessionActiveRef.current) return;
+            
             const inputData = e.inputBuffer.getChannelData(0);
-            // Downsample to 16000Hz (required by Gemini Live)
+            // Downsample safely using the actual detected rate
             const downsampledData = downsampleTo16k(inputData, actualSampleRate);
             const pcmBlob = createBlob(downsampledData);
             
-            // Always use current session promise
             if (sessionPromiseRef.current) {
                 sessionPromiseRef.current.then((session: any) => {
                     try {
                         session.sendRealtimeInput({ media: pcmBlob });
                     } catch (e) {
-                        // Silent catch - common when session is closing
+                        // Silent catch for closed sockets
                     }
                 });
             }
@@ -305,24 +320,25 @@ const LiveCompanion: React.FC<LiveCompanionProps> = ({ onBack }) => {
           
           source.connect(processor);
           
-          // CRITICAL: Connect processor to a MUTE gain node, then to destination.
-          // This keeps the processor alive (required by browser) but prevents input echo (hearing yourself).
           const muteNode = inputCtx.createGain();
           muteNode.gain.value = 0;
           muteNode.connect(inputCtx.destination);
           processor.connect(muteNode);
           muteNodeRef.current = muteNode;
+        } else {
+            console.warn("No audio track found in stream. Sending video only.");
         }
       }
 
-      // 5. Setup Video Processing (Send to Gemini)
+      // 6. Setup Video Processing
       const ctx = canvasRef.current?.getContext('2d');
       if (canvasRef.current && ctx) {
         frameIntervalRef.current = window.setInterval(() => {
-          if (videoEl.readyState >= 2 && sessionActiveRef.current) { // HAVE_CURRENT_DATA
+          if (videoEl.readyState >= 2 && sessionActiveRef.current) {
             const canvasEl = canvasRef.current!;
-            // Downscale for bandwidth
-            canvasEl.width = videoEl.videoWidth > 800 ? 800 : videoEl.videoWidth; 
+            
+            // FIX: Reduced max width to 480px to save bandwidth and prevent disconnects
+            canvasEl.width = videoEl.videoWidth > 480 ? 480 : videoEl.videoWidth; 
             canvasEl.height = videoEl.videoHeight * (canvasEl.width / videoEl.videoWidth);
             
             ctx.drawImage(videoEl, 0, 0, canvasEl.width, canvasEl.height);
@@ -336,9 +352,7 @@ const LiveCompanion: React.FC<LiveCompanionProps> = ({ onBack }) => {
                             session.sendRealtimeInput({
                                 media: { data: base64Data, mimeType: 'image/jpeg' }
                             });
-                        } catch (e) {
-                             // Silent catch
-                        }
+                        } catch (e) {}
                     });
                 }
               }
@@ -350,7 +364,6 @@ const LiveCompanion: React.FC<LiveCompanionProps> = ({ onBack }) => {
     } catch (error: any) {
       console.error("Media Switch Error:", error);
       setErrorMsg("Error switching media: " + error.message);
-      // Fallback to camera if screen/file fails
       if (type !== 'camera') {
         setTimeout(() => switchMediaSource('camera'), 1000);
       }
@@ -399,16 +412,14 @@ const LiveCompanion: React.FC<LiveCompanionProps> = ({ onBack }) => {
       sessionActiveRef.current = false;
       cleanupCurrentMedia();
       
-      // Close session
       if (sessionPromiseRef.current) {
         sessionPromiseRef.current.then(session => {
             try { session.close(); } catch(e) {}
         });
       }
       
-      if (inputContextRef.current) inputContextRef.current.close();
+      // Close output context
       if (audioContextRef.current) audioContextRef.current.close();
-      inputContextRef.current = null;
       audioContextRef.current = null;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -459,11 +470,17 @@ const LiveCompanion: React.FC<LiveCompanionProps> = ({ onBack }) => {
         )}
 
         {/* Status Overlay */}
-        <div className="absolute top-6 left-1/2 -translate-x-1/2 pointer-events-none z-10">
+        <div className="absolute top-6 left-1/2 -translate-x-1/2 pointer-events-none z-10 w-full max-w-md flex flex-col items-center gap-2">
            {errorMsg && (
               <div className="bg-red-500/90 text-white px-4 py-2 rounded-lg shadow-lg backdrop-blur text-sm font-medium animate-pulse">
                 {errorMsg}
               </div>
+           )}
+           {activeSource === 'screen' && (
+             <div className="bg-red-600/80 text-white px-4 py-1.5 rounded-full shadow-lg backdrop-blur text-xs font-bold uppercase tracking-wide flex items-center gap-2">
+               <span className="w-2 h-2 bg-white rounded-full animate-pulse"></span>
+               System Audio Active
+             </div>
            )}
         </div>
 

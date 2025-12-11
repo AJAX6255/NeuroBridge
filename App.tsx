@@ -32,10 +32,10 @@ function App() {
                   </span>
                 </div>
                 <h1 className="text-6xl md:text-7xl font-extrabold tracking-tight text-transparent bg-clip-text bg-gradient-to-r from-slate-100 via-indigo-200 to-slate-300 drop-shadow-sm">
-                  NeuroBridge
+                  ND4I
                 </h1>
                 <p className="text-lg md:text-xl text-slate-400 max-w-2xl mx-auto leading-relaxed font-light">
-                  An adaptive cognitive interface for neurodivergent minds.
+                  AI Companion for Neurodivergent Individuals.
                   <br className="hidden md:block" />
                   Bridging the gap between internal processing and external social dynamics through real-time AI augmentation.
                 </p>

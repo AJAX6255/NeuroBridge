@@ -109,7 +109,8 @@ const NDStateMonitor: React.FC<NDStateMonitorProps> = ({ onBack }) => {
       const ai = new GoogleGenAI({ apiKey: process.env.API_KEY });
       
       // Audio Contexts - request 16k but browser might give more
-      inputContextRef.current = new (window.AudioContext || (window as any).webkitAudioContext)({ sampleRate: 16000 });
+      // FIX: Removed fixed sample rate constraint to improve stability
+      inputContextRef.current = new (window.AudioContext || (window as any).webkitAudioContext)();
       audioContextRef.current = new (window.AudioContext || (window as any).webkitAudioContext)({ sampleRate: 24000 });
       
       // Camera Stream
